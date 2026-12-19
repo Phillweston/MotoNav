@@ -243,12 +243,12 @@
 #define STAGE_NEAR_M 100   // 小于等于这个距离：橙色警示
 
 #include <Arduino.h>
+#include <M5Unified.h>
 #include "Arduino_GFX_Library.h"
 #include "pin_config.h"
 #include <M5IOE1.h>
 #include <M5PM1.h>
 #include <Wire.h>
-#include "TouchDrvCST816.hpp"
 #include "PortScale.h"
      // C152 CST820B 触摸屏（SensorLib）
 #include <Preferences.h>
@@ -280,7 +280,18 @@ void flushLogicalFrame(const uint16_t *fb);
 M5IOE1 ioe1;
 M5PM1 pm1;
 bool ioe1OK=false;
+float imuAx=0, imuAy=0, imuAz=0;
+bool boardRtcOK=false;
+void boardSensorsPoll() {
+  static unsigned long last=0;
+  if (millis()-last < 1000) return;
+  last=millis();
+  M5.Imu.getAccel(&imuAx, &imuAy, &imuAz);
+  m5::rtc_datetime_t dt;
+  boardRtcOK = M5.Rtc.getDateTime(&dt);
+}
 unsigned long vibrationOffAt=0;
+bool lastButtonA=true, lastButtonB=true;
 void vibrationPulse(uint16_t ms=35) {
   if (!ioe1OK) return;
   ioe1.setPwmFrequency(5000);
@@ -293,8 +304,18 @@ void vibrationPoll() {
     vibrationOffAt=0;
   }
 }
+void buttonsPoll() {
+  M5.update();
+  if (M5.BtnA.wasPressed()) { M5.Speaker.tone(880, 70); vibrationPulse(60); }
+  if (M5.BtnB.wasPressed()) { M5.Speaker.tone(660, 70); vibrationPulse(60); }
+  bool a=digitalRead(BUTTON_A_PIN), b=digitalRead(BUTTON_B_PIN);
+  if (lastButtonA && !a) vibrationPulse(60);
+  if (lastButtonB && !b) vibrationPulse(60);
+  lastButtonA=a; lastButtonB=b;
+}
 void boardBrightness(uint8_t value) {
   if (ioe1OK) ioe1.digitalWrite(M5IOE1_PIN_8, value > 0 ? HIGH : LOW);
+  M5.Display.setBrightness(value);
 }
 // 先画在内存里的“画布”上，画完再一次性推到屏幕（需要 PSRAM：OPI PSRAM）
 // v2.2：可以切换画布内存的画布，用来做双缓冲
@@ -2168,7 +2189,7 @@ unsigned long callAt = 0, callSeenAt = 0;
 
 // v5.2 触屏接电话：按住任意位置 HOLD_MS 毫秒 → 发 "T,A" 给手机（v6.9 800 → 200）
 #define HOLD_MS 200
-TouchDrvCST816 touch;
+
 bool touchOK = false;
 unsigned long touchHoldAt = 0, touchLastSeen = 0;
 float touchHold = 0;                 // 0~1 按住的进度
@@ -2182,10 +2203,8 @@ volatile bool touchIrq = false;
 void IRAM_ATTR onTouchIrq() { touchIrq = true; }
 
 void touchInit() {
-  touch.setPins(TP_RESET, TP_INT);
-  touchOK = touch.begin(Wire, CST816_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
-  Serial.println(touchOK ? "touch ok" : "touch not found");
-  if (touchOK) { touch.disableAutoSleep();attachInterrupt(TP_INT, onTouchIrq, FALLING); }   // v5.3
+  touchOK=true;
+  Serial.println("M5Unified touch enabled");
 }
 
 bool touchDown = false;
@@ -2207,9 +2226,13 @@ void touchPoll() {
   lastPoll = now;
   touchIrq = false;
   if (callAnswerSent && now - callAnswerAt > 4000) callAnswerSent = false;   // 4 秒还在响：允许再按一次
+  auto detail = M5.Touch.getDetail();
   int16_t x[5] = {0}, y[5] = {0};
-  uint8_t n = touch.getPoint(x, y, 1);
-  if(n>0) { x[0]=PortScale::touch(x[0]);y[0]=PortScale::touch(y[0]); }
+  uint8_t n = detail.isPressed() ? 1 : 0;
+  if (n > 0) {
+    x[0] = PortScale::touch(detail.x);
+    y[0] = PortScale::touch(detail.y);
+  }
   if (n > 0) {
     if (!touchDown) {
       touchDown = true;
@@ -8981,8 +9004,17 @@ void makeBleName() {
 void setup() {
   makeBleName();                                       // v7.0 先算好蓝牙名（首页要显示）
   Serial.begin(115200);
+  auto m5cfg = M5.config();
+  m5cfg.output_power = true;
+  m5cfg.internal_imu = true;
+  m5cfg.internal_rtc = true;
+  m5cfg.internal_mic = true;
+  m5cfg.internal_spk = true;
+  M5.begin(m5cfg);
   Serial.setTxTimeoutMs(0);   // 没打开串口监视器时打印不等待（v1.2 的修复）
   Wire.begin(IIC_SDA, IIC_SCL);
+  pinMode(BUTTON_A_PIN, INPUT_PULLUP);
+  pinMode(BUTTON_B_PIN, INPUT_PULLUP);
   ioe1OK = ioe1.begin(&Wire, M5IOE1_I2C_ADDR, IIC_SDA, IIC_SCL, IIC_FREQ) == M5IOE1_OK;
   if (ioe1OK) {
     ioe1.pinMode(M5IOE1_PIN_8, OUTPUT);
@@ -9074,7 +9106,10 @@ void setup() {
 }
 
 void loop() {
+  boardSensorsPoll();
+  M5.update();
   vibrationPoll();
+  buttonsPoll();
   saveRotIfDue();                                      // v6.4
   // v6.5 连上 60 秒还没通过验证（不是自己的手机）：断开，让自己的手机能连
 #if defined(CONFIG_NIMBLE_ENABLED)
